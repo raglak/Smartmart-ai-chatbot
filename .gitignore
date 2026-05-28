@@ -5,5 +5,3 @@ __pycache__/
 faiss_index/
 .vscode/
 *.zip
-patch.py
-fix_cards.py
