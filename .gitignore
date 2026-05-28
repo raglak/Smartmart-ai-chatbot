@@ -1,0 +1,9 @@
+venv/
+__pycache__/
+*.pyc
+.env
+faiss_index/
+.vscode/
+*.zip
+patch.py
+fix_cards.py
