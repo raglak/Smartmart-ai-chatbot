@@ -1,416 +1,308 @@
 """
 query_router.py  –  SmartMart AI Hybrid Query Router
 =====================================================
-Classifies an incoming user query as either:
-  • "structured"  →  answer with pandas filtering on the CSV
-  • "semantic"    →  answer with the RAG pipeline
 
-Then, for structured queries, executes the appropriate filter and formats
-a clean, human-readable response.
+Routes incoming queries to one of three paths:
 
-Design goals
-------------
-* Beginner-friendly: every function has a single responsibility.
-* Production-style: regex patterns are compiled once, exceptions are caught.
-* Zero architecture changes: the router is just a helper called from chatbot.py.
+  "structured"    → pandas DataFrame filtering  (price / category / rating / stock)
+  "semantic"      → RAG vector retrieval + Groq LLM
+  "domain_reject" → polite refusal (iPhones, Bitcoin, etc.)
+
+Why this exists
+---------------
+The RAG similarity-score filter is correct to reject truly off-topic queries,
+but it also rejects VALID structured queries like "products under ₹500" because
+those phrases don't appear verbatim in product text chunks.
+
+The fix: intercept structured queries BEFORE the RAG pipeline and answer them
+directly with pandas — 100% accurate, zero hallucination risk, zero LLM calls.
 """
 
+from __future__ import annotations
 import re
 import pandas as pd
-from typing import Optional
 
 
-# ---------------------------------------------------------------------------
-# Category aliases  (maps common user words → actual CSV category values)
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════════
+# 1.  Off-topic keywords  (domain guard)
+# ═══════════════════════════════════════════════════════════════════════════
 
-CATEGORY_ALIASES: dict[str, str] = {
-    # Dairy
-    "dairy":            "Dairy",
-    "milk":             "Dairy",
-    "cheese":           "Dairy",
-    "butter":           "Dairy",
-    "curd":             "Dairy",
-    "paneer":           "Dairy",
-    "yogurt":           "Dairy",
-    "dairy alternatives": "Dairy Alternatives",
-    "oat milk":         "Dairy Alternatives",
-    "soy milk":         "Dairy Alternatives",
-    # Snacks
-    "snacks":           "Snacks & Biscuits",
-    "biscuits":         "Snacks & Biscuits",
-    "cookies":          "Snacks & Biscuits",
-    "chips":            "Snacks & Biscuits",
-    "namkeen":          "Snacks & Biscuits",
-    # Beverages
-    "beverages":        "Beverages & Tea",
-    "drinks":           "Beverages & Tea",
-    "tea":              "Beverages & Tea",
-    "coffee":           "Beverages & Tea",
-    "juice":            "Beverages & Tea",
-    # Grains
-    "grains":           "Grains & Flour",
-    "flour":            "Grains & Flour",
-    "atta":             "Grains & Flour",
-    "rice":             "Grains & Flour",
-    "wheat":            "Grains & Flour",
-    # Cooking oil
-    "oil":              "Cooking Oil",
-    "cooking oil":      "Cooking Oil",
-    "sunflower oil":    "Cooking Oil",
-    # Breakfast
-    "breakfast":        "Breakfast & Cereals",
-    "cereals":          "Breakfast & Cereals",
-    "oats":             "Breakfast & Cereals",
-    "cornflakes":       "Breakfast & Cereals",
-    # Chocolates
-    "chocolates":       "Chocolates & Candies",
-    "candy":            "Chocolates & Candies",
-    "candies":          "Chocolates & Candies",
-    "sweets":           "Chocolates & Candies",
-    # Health
-    "health drinks":    "Health Drinks",
-    "health supplements": "Health Supplements",
-    "supplements":      "Health Supplements",
-    "protein":          "Health Supplements",
-    "vitamins":         "Health Supplements",
-    # Others
-    "pulses":           "Pulses & Lentils",
-    "lentils":          "Pulses & Lentils",
-    "dal":              "Pulses & Lentils",
-    "spices":           "Salt & Spices",
-    "salt":             "Salt & Spices",
-    "masala":           "Salt & Spices",
-    "sauces":           "Sauces & Condiments",
-    "ketchup":          "Sauces & Condiments",
-    "jam":              "Jams & Spreads",
-    "spreads":          "Jams & Spreads",
-    "peanut butter":    "Jams & Spreads",
-    "dry fruits":       "Dry Fruits & Nuts",
-    "nuts":             "Dry Fruits & Nuts",
-    "almonds":          "Dry Fruits & Nuts",
-    "cashews":          "Dry Fruits & Nuts",
-    "instant":          "Instant Foods",
-    "noodles":          "Instant Foods",
-    "maggi":            "Instant Foods",
-    "natural":          "Natural Foods",
-    "organic":          "Natural Foods",
-    "baby food":        "Baby Foods",
-    "baby":             "Baby Foods",
+_OFF_TOPIC: list[str] = [
+    "iphone", "android phone", "samsung phone", "oneplus", "pixel phone",
+    "laptop", "macbook", "computer", "tablet", "ipad",
+    "bitcoin", "crypto", "ethereum", "nft", "stock market", "nse", "bse", "mutual fund",
+    "movie", "netflix", "amazon prime", "hotstar", "series", "web series",
+    "spotify", "song", "music album",
+    "flight", "airline", "hotel booking", "train ticket", "bus ticket",
+    "visa", "passport", "immigration",
+    "cricket score", "football score", "ipl score",
+    "weather forecast", "politics", "election",
+]
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 2.  Structured query signal patterns
+# ═══════════════════════════════════════════════════════════════════════════
+
+_STRUCTURED_SIGNALS: list[re.Pattern] = [
+    re.compile(p, re.IGNORECASE) for p in [
+        # price comparisons
+        r"\b(under|below|less\s+than)\b.{0,15}\d+",
+        r"\b(above|over|more\s+than)\b.{0,15}\d+",
+        r"\bbetween\b.{0,10}\d+.{0,10}\d+",
+        r"\d+.{0,10}\bto\b.{0,10}\d+",
+        r"\b(cheapest|lowest\s+price|most\s+expensive|highest\s+price)\b",
+        r"₹\s*\d+",
+        r"\brs\.?\s*\d+",
+        r"\d+\s*rupees?\b",
+        # rating filters
+        r"\brating\b.{0,25}\d",
+        r"\brated\b.{0,20}(above|over|below|under)\b",
+        r"\b(top\s+rated|best\s+rated|highest\s+rated)\b",
+        # stock
+        r"\bin\s+stock\b",
+        r"\bout\s+of\s+stock\b",
+        r"\bavailable\s+(products?|items?)\b",
+        # list/show/all intent
+        r"\b(show|list|display|give\s+me|find)\b.{0,20}(all\s+)?(products?|items?)",
+        r"\ball\s+(products?|items?)\b",
+    ]
+]
+
+# Every actual category from the CSV (lowercase for matching)
+_CATEGORIES: list[str] = [
+    "dairy", "beverages", "tea", "breakfast", "cereals",
+    "chocolates", "candies", "cooking oil", "grains", "flour",
+    "pulses", "lentils", "salt", "spices", "sauces", "condiments",
+    "snacks", "biscuits", "instant foods", "dry fruits", "nuts",
+    "health drinks", "supplements", "baby foods", "jams", "spreads",
+    "natural foods", "dairy alternatives",
+]
+
+# Intent words that alone don't indicate structured query
+_INTENT_WORDS = {
+    "show", "list", "give", "what", "display", "find", "get",
+    "all", "any", "are", "have", "products", "items", "available",
+    "do", "you", "sell", "carry", "stock",
 }
 
-# ---------------------------------------------------------------------------
-# Compiled regex patterns for structured-query detection
-# ---------------------------------------------------------------------------
 
-# Price patterns  e.g. "under ₹500", "below 200", "above ₹100", "less than 300"
-_PRICE_PATTERN = re.compile(
-    r"""
-    (?:
-        (?P<below_kw>under|below|less\s+than|cheaper\s+than|within|upto|up\s+to)
-        \s*[₹rs\.]*\s*(?P<below_val>\d+(?:\.\d+)?)
-    |
-        (?P<above_kw>above|over|more\s+than|greater\s+than|exceeds?|atleast|at\s+least)
-        \s*[₹rs\.]*\s*(?P<above_val>\d+(?:\.\d+)?)
-    |
-        (?:between\s+)?[₹rs\.]*\s*(?P<range_low>\d+(?:\.\d+)?)\s*(?:[-–]|to|and)\s*[₹rs\.]*\s*(?P<range_high>\d+(?:\.\d+)?)
-    )
-    """,
-    re.IGNORECASE | re.VERBOSE,
-)
-
-# Rating patterns  e.g. "rating above 4", "rated 4.5+", "stars above 4"
-_RATING_PATTERN = re.compile(
-    r"""
-    (?:rating|rated|stars?)\s*
-    (?:above|over|more\s+than|greater\s+than|atleast|at\s+least|of)?\s*
-    (?P<rating>\d(?:\.\d)?)
-    |
-    (?P<rating2>\d(?:\.\d)?)\s*(?:\+|stars?|rating)
-    """,
-    re.IGNORECASE | re.VERBOSE,
-)
-
-# Stock patterns  e.g. "in stock", "available", "out of stock"
-_STOCK_PATTERN = re.compile(
-    r"\b(?:in\s+stock|available|out\s+of\s+stock|not\s+available)\b",
-    re.IGNORECASE,
-)
-
-# Category filter signals  e.g. "show dairy", "list snacks", "dairy items", "snack products"
-_CATEGORY_TRIGGER = re.compile(
-    r"\b(?:show|list|display|get|find|give|fetch|what\s+are|tell\s+me|filter)?\s*"
-    r"(?:" + "|".join(re.escape(k) for k in CATEGORY_ALIASES) + r")"
-    r"\s*(?:items?|products?|things?|stuff|options?)?\b",
-    re.IGNORECASE,
-)
-
-# Strong structured-query trigger words
-_STRUCTURED_TRIGGERS = re.compile(
-    r"\b(?:show|list|display|filter|find|get|fetch|all|products?)\b",
-    re.IGNORECASE,
-)
-
-
-# ---------------------------------------------------------------------------
-# Public API  –  classify_query
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════════
+# 3.  Public classifier
+# ═══════════════════════════════════════════════════════════════════════════
 
 def classify_query(query: str) -> str:
     """
-    Classify a user query as 'structured' or 'semantic'.
-
-    Structured queries rely on explicit filter conditions (price, category,
-    rating, stock) that are best served by pandas.  Semantic queries are
-    open-ended and benefit from vector-similarity search + LLM reasoning.
-
-    Parameters
-    ----------
-    query : str  –  raw user input
-
-    Returns
-    -------
-    'structured' | 'semantic'
+    Returns one of: "domain_reject" | "structured" | "semantic"
     """
     q = query.strip().lower()
 
-    has_price    = bool(_PRICE_PATTERN.search(q))
-    has_rating   = bool(_RATING_PATTERN.search(q))
-    has_stock    = bool(_STOCK_PATTERN.search(q))
-    has_category = bool(_CATEGORY_TRIGGER.search(q))
+    # ── domain guard ──────────────────────────────────────────────────────
+    for kw in _OFF_TOPIC:
+        if kw in q:
+            return "domain_reject"
 
-    if has_price or has_rating or has_stock or has_category:
-        return "structured"
+    # ── structured signal ─────────────────────────────────────────────────
+    for pattern in _STRUCTURED_SIGNALS:
+        if pattern.search(q):
+            return "structured"
+
+    # ── bare category mention (e.g. "dairy products", "show snacks") ──────
+    tokens = set(re.findall(r"\w+", q)) - _INTENT_WORDS
+    for cat in _CATEGORIES:
+        cat_words = set(cat.split())
+        if cat_words and cat_words <= tokens:
+            return "structured"
 
     return "semantic"
 
 
-# ---------------------------------------------------------------------------
-# Filter helpers  –  each handles one filter dimension
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════════
+# 4.  Pandas filter helpers
+# ═══════════════════════════════════════════════════════════════════════════
 
-def _parse_price_condition(query: str) -> Optional[dict]:
-    """
-    Extract price filter parameters from a query string.
+def _coerce(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    if "price"  in df.columns: df["price"]  = pd.to_numeric(df["price"],  errors="coerce")
+    if "rating" in df.columns: df["rating"] = pd.to_numeric(df["rating"], errors="coerce")
+    return df
 
-    Returns a dict like:
-        {"type": "below", "value": 500}
-        {"type": "above", "value": 200}
-        {"type": "range", "low": 100, "high": 300}
-    or None if no price condition found.
-    """
-    m = _PRICE_PATTERN.search(query)
-    if not m:
-        return None
+def _nums(text: str) -> list[float]:
+    return [float(x) for x in re.findall(r"\d+(?:\.\d+)?", text)]
 
-    if m.group("below_val"):
-        return {"type": "below", "value": float(m.group("below_val"))}
-    if m.group("above_val"):
-        return {"type": "above", "value": float(m.group("above_val"))}
-    if m.group("range_low") and m.group("range_high"):
-        return {
-            "type": "range",
-            "low":  float(m.group("range_low")),
-            "high": float(m.group("range_high")),
-        }
+def _cat_match(df: pd.DataFrame, keyword: str) -> pd.DataFrame:
+    if "category" not in df.columns:
+        return df
+    return df[df["category"].str.lower().str.contains(keyword, na=False)].reset_index(drop=True)
+
+def _find_category(q: str) -> str | None:
+    for cat in _CATEGORIES:
+        if cat in q:
+            return cat
     return None
 
 
-def _parse_rating_condition(query: str) -> Optional[float]:
-    """
-    Extract minimum rating threshold from a query.
-    Returns a float (e.g. 4.0) or None.
-    """
-    m = _RATING_PATTERN.search(query)
-    if not m:
-        return None
-    val = m.group("rating") or m.group("rating2")
-    if val:
-        return float(val)
-    return None
+# ═══════════════════════════════════════════════════════════════════════════
+# 5.  Query parser → filter dispatcher
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _apply_filter(q: str, df: pd.DataFrame) -> tuple[pd.DataFrame, str]:
+    """Parse query tokens and apply the matching pandas filter(s)."""
+    df   = _coerce(df)
+    cat  = _find_category(q)
+    nums = _nums(q)
+
+    def with_cat(result: pd.DataFrame) -> pd.DataFrame:
+        return _cat_match(result, cat) if cat else result
+
+    # price range  (between X and Y  /  X to Y)
+    if re.search(r"\bbetween\b", q) or re.search(r"\d+\s*to\s*\d+", q):
+        if len(nums) >= 2:
+            lo, hi = sorted(nums[:2])
+            result = df[(df["price"] >= lo) & (df["price"] <= hi)].sort_values("price")
+            return with_cat(result).reset_index(drop=True), f"🛒 Products between ₹{lo:.0f} and ₹{hi:.0f}:"
+
+    # price under / below / less than
+    if re.search(r"\b(under|below|less\s+than)\b", q) and nums:
+        val    = nums[0]
+        result = df[df["price"] <= val].sort_values("price")
+        cat_lbl = f" in {cat.title()}" if cat else ""
+        return with_cat(result).reset_index(drop=True), f"🛒 Products{cat_lbl} under ₹{val:.0f}:"
+
+    # price above / over / more than
+    if re.search(r"\b(above|over|more\s+than)\b", q) and nums:
+        val    = nums[0]
+        result = df[df["price"] >= val].sort_values("price", ascending=False)
+        cat_lbl = f" in {cat.title()}" if cat else ""
+        return with_cat(result).reset_index(drop=True), f"💰 Products{cat_lbl} above ₹{val:.0f}:"
+
+    # cheapest
+    if re.search(r"\b(cheapest|lowest\s+price)\b", q):
+        base = _cat_match(df, cat) if cat else df
+        return base.nsmallest(10, "price").reset_index(drop=True), "💸 Cheapest products:"
+
+    # most expensive
+    if re.search(r"\b(most\s+expensive|highest\s+price)\b", q):
+        base = _cat_match(df, cat) if cat else df
+        return base.nlargest(10, "price").reset_index(drop=True), "💎 Most expensive products:"
+
+    # top / best rated
+    if re.search(r"\b(top\s+rated|best\s+rated|highest\s+rated)\b", q):
+        base = _cat_match(df, cat) if cat else df
+        return base.nlargest(10, "rating").reset_index(drop=True), "🏆 Top rated products:"
+
+    # rating above N
+    if re.search(r"\brating\b.{0,25}(above|over|greater|more)", q) and nums:
+        val    = nums[0]
+        result = df[df["rating"] >= val].sort_values("rating", ascending=False)
+        return with_cat(result).reset_index(drop=True), f"⭐ Products rated {val}+ stars:"
+
+    # rating below N
+    if re.search(r"\brating\b.{0,25}(below|under|less)", q) and nums:
+        val    = nums[0]
+        result = df[df["rating"] <= val].sort_values("rating")
+        return with_cat(result).reset_index(drop=True), f"⭐ Products rated below {val} stars:"
+
+    # in stock
+    if re.search(r"\bin\s+stock\b|\bavailable\b", q):
+        numeric = pd.to_numeric(df.get("stock", pd.Series(dtype=float)), errors="coerce")
+        if numeric.notna().any():
+            result = df[numeric > 0]
+        else:
+            result = df[df["stock"].astype(str).str.lower().str.contains("in stock", na=False)]
+        return with_cat(result).reset_index(drop=True), "✅ Products currently in stock:"
+
+    # out of stock
+    if re.search(r"\bout\s+of\s+stock\b", q):
+        numeric = pd.to_numeric(df.get("stock", pd.Series(dtype=float)), errors="coerce")
+        if numeric.notna().any():
+            result = df[numeric <= 0]
+        else:
+            result = df[df["stock"].astype(str).str.lower().str.contains("out", na=False)]
+        return result.reset_index(drop=True), "❌ Products out of stock:"
+
+    # bare category listing
+    if cat:
+        result = _cat_match(df, cat)
+        return result, f"🏪 All products in {cat.title()}:"
+
+    # fallback
+    return df.head(15).reset_index(drop=True), "🛒 Products in our catalog:"
 
 
-def _parse_category(query: str) -> Optional[str]:
-    """
-    Detect category name from query via CATEGORY_ALIASES lookup.
-    Returns the canonical CSV category string or None.
-    """
-    q_lower = query.lower()
-    # Sort by length descending so longer, more specific phrases match first
-    for alias in sorted(CATEGORY_ALIASES.keys(), key=len, reverse=True):
-        if alias in q_lower:
-            return CATEGORY_ALIASES[alias]
-    return None
+# ═══════════════════════════════════════════════════════════════════════════
+# 6.  Format results as readable chat text
+# ═══════════════════════════════════════════════════════════════════════════
 
+def _format_results(df: pd.DataFrame, heading: str, max_rows: int = 12) -> str:
+    if df.empty:
+        return "I couldn't find any products matching that filter in our SmartMart database."
 
-def _parse_stock_condition(query: str) -> Optional[str]:
-    """
-    Detect stock filter intent.
-    Returns 'in_stock' | 'out_of_stock' | None.
-    """
-    q_lower = query.lower()
-    if re.search(r"\b(?:out\s+of\s+stock|not\s+available)\b", q_lower):
-        return "out_of_stock"
-    if re.search(r"\b(?:in\s+stock|available)\b", q_lower):
-        return "in_stock"
-    return None
+    shown = df.head(max_rows)
+    total = len(df)
+    lines = [f"{heading}\n"]
 
+    for _, row in shown.iterrows():
+        name   = row.get("product_name", "Unknown")
+        price  = row.get("price", None)
+        rating = row.get("rating", None)
+        offer  = str(row.get("offer", "")).strip()
+        brand  = str(row.get("brand", "")).strip()
 
-# ---------------------------------------------------------------------------
-# Core filter function
-# ---------------------------------------------------------------------------
+        p_str = f"₹{price:.0f}" if pd.notna(price) else "N/A"
+        r_str = f"  ⭐ {rating}" if pd.notna(rating) else ""
+        b_str = f"  ({brand})" if brand and brand.lower() != "nan" else ""
+        o_str = (f"  🏷️ {offer}"
+                 if offer and offer.lower() not in ("nan", "no current offer", "")
+                 else "")
 
-def filter_products(df: pd.DataFrame, query: str) -> pd.DataFrame:
-    """
-    Apply pandas filters to the product DataFrame based on the query.
+        lines.append(f"• **{name}**{b_str} — {p_str}{r_str}{o_str}")
 
-    Handles combinations of:
-      • Price  (below / above / range)
-      • Category
-      • Rating
-      • Stock availability
-
-    Parameters
-    ----------
-    df    : pd.DataFrame  –  the supermarket product catalog
-    query : str           –  raw user query
-
-    Returns
-    -------
-    pd.DataFrame  –  filtered rows (may be empty)
-    """
-    result = df.copy()
-
-    # ── Price filter ──────────────────────────────────────────────────
-    price_cond = _parse_price_condition(query)
-    if price_cond:
-        if price_cond["type"] == "below":
-            result = result[result["price"] <= price_cond["value"]]
-        elif price_cond["type"] == "above":
-            result = result[result["price"] >= price_cond["value"]]
-        elif price_cond["type"] == "range":
-            result = result[
-                (result["price"] >= price_cond["low"]) &
-                (result["price"] <= price_cond["high"])
-            ]
-
-    # ── Category filter ───────────────────────────────────────────────
-    category = _parse_category(query)
-    if category:
-        result = result[
-            result["category"].str.lower() == category.lower()
-        ]
-
-    # ── Rating filter ─────────────────────────────────────────────────
-    min_rating = _parse_rating_condition(query)
-    if min_rating:
-        result = result[result["rating"] >= min_rating]
-
-    # ── Stock filter ──────────────────────────────────────────────────
-    stock_cond = _parse_stock_condition(query)
-    if stock_cond == "in_stock":
-        result = result[result["stock"] > 0]
-    elif stock_cond == "out_of_stock":
-        result = result[result["stock"] == 0]
-
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Response formatter
-# ---------------------------------------------------------------------------
-
-def format_structured_response(df_filtered: pd.DataFrame, query: str) -> str:
-    """
-    Turn a filtered DataFrame into a clean, human-readable response string.
-
-    Parameters
-    ----------
-    df_filtered : pd.DataFrame  –  rows that matched the filter
-    query       : str           –  original query (used for context label)
-
-    Returns
-    -------
-    str  –  formatted markdown-style response
-    """
-    if df_filtered.empty:
-        return (
-            "🔍 No products matched your filter criteria.\n\n"
-            "Try broadening your search — for example, increasing the price "
-            "limit or removing a category restriction. "
-            "You can also ask me something like *'Show all snacks'* or "
-            "*'Products under ₹200'*."
-        )
-
-    count = len(df_filtered)
-    # Cap display at 10 to keep response readable
-    display_df = df_filtered.head(10).sort_values("rating", ascending=False)
-
-    lines: list[str] = [
-        f"🛒 **Found {count} product{'s' if count > 1 else ''} matching your criteria:**\n"
-    ]
-
-    for _, row in display_df.iterrows():
-        offer_badge = (
-            f"  🏷️ *{row['offer']}*" if row.get("offer") and row["offer"] != "No Current Offer"
-            else ""
-        )
-        stock_badge = "✅ In Stock" if row.get("stock", 0) > 0 else "❌ Out of Stock"
-        rating_stars = "⭐" * int(round(float(row.get("rating", 0))))
-
-        lines.append(
-            f"**{row['product_name']}**\n"
-            f"  💰 ₹{row['price']}  |  {rating_stars} {row['rating']}/5  |  {stock_badge}"
-            f"{offer_badge}\n"
-            f"  📦 Brand: {row.get('brand', 'N/A')}  |  Category: {row.get('category', 'N/A')}\n"
-        )
-
-    if count > 10:
-        lines.append(f"\n*…and {count - 10} more products. Refine your search to narrow down results.*")
+    if total > max_rows:
+        lines.append(f"\n_Showing {max_rows} of {total} matching products._")
 
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------------------
-# Main entry point  –  handle_structured_query
-# ---------------------------------------------------------------------------
+# ═══════════════════════════════════════════════════════════════════════════
+# 7.  Public entry point  (same return shape as ask_grounded)
+# ═══════════════════════════════════════════════════════════════════════════
 
-def handle_structured_query(df: pd.DataFrame, query: str) -> dict:
+def handle_structured_query(query: str, df: pd.DataFrame) -> dict:
     """
-    Process a structured (filter-based) query end-to-end.
+    Parse the query, filter the DataFrame, return a response dict.
 
-    Parameters
-    ----------
-    df    : pd.DataFrame  –  full product catalog DataFrame
-    query : str           –  user query (already classified as 'structured')
-
-    Returns
-    -------
-    dict compatible with the shape returned by ask_grounded():
-        answer       : str
-        source_docs  : []     (not used for structured queries)
-        scores       : []
-        refused      : bool
-        refusal_type : str | None
-        query_type   : 'structured'   (extra field for UI awareness)
+    Return shape is identical to ask_grounded() so app.py needs
+    zero special-casing for structured vs semantic results.
     """
+    if df is None or df.empty:
+        return _refuse("No dataset loaded. Please load the sample dataset first.")
+
     try:
-        filtered = filter_products(df, query)
-        answer   = format_structured_response(filtered, query)
-        return {
-            "answer":       answer,
-            "source_docs":  [],
-            "scores":       [],
-            "refused":      False,
-            "refusal_type": None,
-            "query_type":   "structured",
-        }
+        result_df, heading = _apply_filter(query.lower(), df)
     except Exception as exc:
-        return {
-            "answer":       f"⚠️ Error while filtering products: {exc}",
-            "source_docs":  [],
-            "scores":       [],
-            "refused":      True,
-            "refusal_type": "error",
-            "query_type":   "structured",
-        }
+        return _refuse(f"Filter error: {exc}")
+
+    answer = _format_results(result_df, heading)
+
+    return {
+        "answer":        answer,
+        "source_docs":   [],
+        "scores":        [],
+        "refused":       result_df.empty,
+        "refusal_type":  "no_results" if result_df.empty else None,
+        "route":         "structured",
+        "filtered_df":   result_df,
+    }
+
+
+def _refuse(msg: str) -> dict:
+    return {
+        "answer":       msg,
+        "source_docs":  [],
+        "scores":       [],
+        "refused":      True,
+        "refusal_type": "no_results",
+        "route":        "structured",
+        "filtered_df":  pd.DataFrame(),
+    }

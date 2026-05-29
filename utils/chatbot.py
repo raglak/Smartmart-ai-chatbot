@@ -1,16 +1,17 @@
 """
-chatbot.py  –  SmartMart AI core RAG logic  (Hybrid Query Routing edition)
-==========================================================================
+chatbot.py  –  SmartMart AI core RAG logic.
 
-Changes in this version
------------------------
-* Hybrid routing added to ask_grounded():
-    - Structured queries (price / category / rating / stock filters)
-      are handled by pandas via query_router.handle_structured_query().
-    - Semantic queries still flow through the full RAG pipeline unchanged.
-* Everything else (SYSTEM_PROMPT, get_llm, build_chain, ask) is untouched.
-* temperature=0, strict hallucination prevention, and domain refusal are
-  all preserved exactly as before.
+Changes vs original
+-------------------
+* SYSTEM_PROMPT   – rewritten to be strictly context-only; instructs the LLM
+                    to refuse questions not covered by the retrieved context.
+* get_llm()       – temperature now defaults to 0 (deterministic / factual).
+* build_chain()   – unchanged interface; temperature passed through.
+* ask()           – unchanged interface.
+* ask_grounded()  – NEW: wraps retrieval + score filtering + domain check
+                    before calling the chain.  Returns a richer dict that
+                    includes `source_docs`, `scores`, and `refused` flag so
+                    the UI can show explainability info.
 """
 
 import os
@@ -19,10 +20,8 @@ from langchain_classic.chains import ConversationalRetrievalChain
 from langchain_classic.memory import ConversationBufferWindowMemory
 from langchain_core.prompts import PromptTemplate
 from langchain_community.vectorstores import FAISS
-import pandas as pd
 
 from utils.retriever import get_retriever, retrieve_filtered, is_query_in_domain
-from utils.query_router import classify_query, handle_structured_query
 
 
 # ---------------------------------------------------------------------------
@@ -46,7 +45,7 @@ DOMAIN_REFUSAL_MSG = (
 
 
 # ---------------------------------------------------------------------------
-# Strict context-only system prompt  (unchanged)
+# Strict context-only system prompt
 # ---------------------------------------------------------------------------
 
 SYSTEM_PROMPT = """You are SmartMart AI, a supermarket product assistant.
@@ -86,17 +85,19 @@ QA_PROMPT = PromptTemplate(
 
 
 # ---------------------------------------------------------------------------
-# LLM setup  (unchanged)
+# LLM setup
 # ---------------------------------------------------------------------------
 
 def get_llm(
     api_key: str,
     model: str = "llama-3.1-8b-instant",
-    temperature: float = 0.0,
+    temperature: float = 0.0,          # 0 = fully deterministic / factual
 ) -> ChatGroq:
     """
     Initialise the Groq LLM.
-    temperature=0 keeps the model grounded in retrieved context.
+
+    temperature=0 eliminates creative variance so the model stays
+    grounded in the retrieved context rather than hallucinating details.
     """
     return ChatGroq(
         api_key=api_key,
@@ -107,7 +108,7 @@ def get_llm(
 
 
 # ---------------------------------------------------------------------------
-# Chain builder  (unchanged)
+# Chain builder  (interface unchanged)
 # ---------------------------------------------------------------------------
 
 def build_chain(
@@ -118,7 +119,17 @@ def build_chain(
 ) -> ConversationalRetrievalChain:
     """
     Build a ConversationalRetrievalChain with memory.
-    Interface is unchanged — called exactly as before from app.py.
+
+    Parameters
+    ----------
+    vectorstore : FAISS  – the built vector store
+    api_key     : str    – Groq API key
+    k           : int    – number of docs to retrieve
+    model       : str    – Groq model name
+
+    Returns
+    -------
+    ConversationalRetrievalChain
     """
     llm       = get_llm(api_key, model, temperature=0.0)
     retriever = get_retriever(vectorstore, k=k)
@@ -142,90 +153,61 @@ def build_chain(
 
 
 # ---------------------------------------------------------------------------
-# Basic ask  (unchanged)
+# Basic ask  (interface unchanged – still works for simple calls)
 # ---------------------------------------------------------------------------
 
 def ask(chain: ConversationalRetrievalChain, question: str) -> dict:
-    """Send a question to the chain and return the raw result dict."""
+    """
+    Send a question to the chain and return the raw result dict.
+
+    Returns
+    -------
+    dict with keys: 'answer', 'source_documents'
+    """
     return chain.invoke({"question": question})
 
 
 # ---------------------------------------------------------------------------
-# Grounded ask  –  now with HYBRID QUERY ROUTING
+# Grounded ask  (NEW – preferred entry point for the UI)
 # ---------------------------------------------------------------------------
 
 def ask_grounded(
     chain: ConversationalRetrievalChain,
     vectorstore: FAISS,
     question: str,
-    score_threshold: float = 1.0,
+    score_threshold: float = 1.5,   # raised: semantic queries need looser threshold
     k: int = 5,
-    df: pd.DataFrame = None,          # NEW: pass the product DataFrame for structured queries
 ) -> dict:
     """
-    Hallucination-resistant question answering with hybrid query routing.
+    Hallucination-resistant question answering.
 
-    Routing pipeline
-    ----------------
-    0. Classify query → 'structured' or 'semantic'
-
-    If STRUCTURED (price / category / rating / stock filter):
-        → Skip RAG entirely; answer directly with pandas filtering.
-        → Always returns real data — never a false refusal.
-
-    If SEMANTIC (recommendations, nutrition, comparisons, etc.):
-        1. Domain check  – reject off-topic questions.
-        2. Score-filtered retrieval – drop chunks above score_threshold.
-        3. Empty-context guard – refuse if nothing survived filtering.
-        4. LLM call – only reached when relevant context exists.
+    Pipeline
+    --------
+    1. Domain check  – reject off-topic questions immediately.
+    2. Filtered retrieval – fetch docs; drop chunks above score_threshold.
+    3. Empty-context guard – refuse if nothing survived filtering.
+    4. LLM call – only reached when relevant context exists.
 
     Parameters
     ----------
     chain            : ConversationalRetrievalChain
-    vectorstore      : FAISS
+    vectorstore      : FAISS  – needed for score-filtered pre-check
     question         : str
     score_threshold  : float  – L2 distance cut-off (lower = stricter)
     k                : int    – number of chunks to retrieve
-    df               : pd.DataFrame | None  – product catalog for structured queries
 
     Returns
     -------
     dict
-        answer       : str
-        source_docs  : list[Document]
-        scores       : list[float]
-        refused      : bool
-        refusal_type : str | None
-        query_type   : 'structured' | 'semantic'
+        answer       : str            – final response text
+        source_docs  : list[Document] – chunks used (empty if refused)
+        scores       : list[float]    – distances for each chunk
+        refused      : bool           – True when a refusal was triggered
+        refusal_type : str            – 'domain' | 'no_context' | None
     """
 
-    # ── Step 0: classify the query ───────────────────────────────────────
-    query_type = classify_query(question)
-
-    # ── BRANCH A: Structured query → pandas filtering ────────────────────
-    if query_type == "structured":
-        # If df was not passed, fall back to semantic (graceful degradation)
-        if df is None or df.empty:
-            query_type = "semantic"
-        else:
-            result = handle_structured_query(df, question)
-            result["query_type"] = "structured"
-            return result
-
-    # ── BRANCH B: Semantic query → RAG pipeline ──────────────────────────
-
-    # Step 1: domain restriction
-    if not is_query_in_domain(question):
-        return {
-            "answer":       DOMAIN_REFUSAL_MSG.format(topic="that topic"),
-            "source_docs":  [],
-            "scores":       [],
-            "refused":      True,
-            "refusal_type": "domain",
-            "query_type":   "semantic",
-        }
-
-    # Step 2: similarity-score-filtered retrieval
+    # ── Step 1: similarity-score-filtered retrieval ───────────────────────
+    # (Domain check is done upstream in query_router.classify_query)
     try:
         docs, scores, has_context = retrieve_filtered(
             vectorstore, question, k=k, threshold=score_threshold
@@ -237,10 +219,9 @@ def ask_grounded(
             "scores":       [],
             "refused":      True,
             "refusal_type": "error",
-            "query_type":   "semantic",
         }
 
-    # Step 3: empty-context guard
+    # ── Step 3: empty-context guard ─────────────────────────────────────
     if not has_context:
         return {
             "answer":       REFUSAL_MSG,
@@ -248,14 +229,14 @@ def ask_grounded(
             "scores":       [],
             "refused":      True,
             "refusal_type": "no_context",
-            "query_type":   "semantic",
         }
 
-    # Step 4: LLM chain call
+    # ── Step 4: call the LLM chain ──────────────────────────────────────
     try:
-        result      = chain.invoke({"question": question})
-        answer      = result.get("answer", REFUSAL_MSG)
-        chain_docs  = result.get("source_documents", docs)
+        result = chain.invoke({"question": question})
+        answer = result.get("answer", REFUSAL_MSG)
+        # Chain's own source docs (may differ slightly from our filtered set)
+        chain_docs = result.get("source_documents", docs)
     except Exception as exc:
         return {
             "answer":       f"⚠️ LLM error: {exc}",
@@ -263,7 +244,6 @@ def ask_grounded(
             "scores":       scores,
             "refused":      True,
             "refusal_type": "error",
-            "query_type":   "semantic",
         }
 
     return {
@@ -272,5 +252,4 @@ def ask_grounded(
         "scores":       scores,
         "refused":      False,
         "refusal_type": None,
-        "query_type":   "semantic",
     }

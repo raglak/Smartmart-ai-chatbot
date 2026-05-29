@@ -25,6 +25,7 @@ from utils.data_loader import load_documents
 from utils.chunking import chunk_documents
 from utils.vectorstore import build_vectorstore, load_vectorstore
 from utils.chatbot import build_chain, ask, ask_grounded
+from utils.query_router import classify_query, handle_structured_query
 from utils.recommendation import (
     get_product_recommendations,
     get_offers,
@@ -36,6 +37,15 @@ from utils.recommendation import (
 
 # ── Load .env ──────────────────────────────────────────────────────────────
 load_dotenv()
+
+# ── Auto-load API key from Streamlit Cloud secrets ──────────────────────────
+# On Streamlit Cloud the .env file doesn't exist, so we pull the key from
+# st.secrets instead.  Locally the .env still works as before.
+try:
+    if "GROQ_API_KEY" in st.secrets:
+        os.environ["GROQ_API_KEY"] = st.secrets["GROQ_API_KEY"]
+except Exception:
+    pass  # No secrets.toml locally — .env is used instead
 
 def load_default_dataset(api_key: str):
     """Auto-load the bundled sample dataset."""
@@ -535,7 +545,7 @@ def init_session():
         "vectorstore": None,      # FAISS instance
         "df": None,               # raw DataFrame
         "dataset_loaded": False,
-        "groq_api_key": os.getenv("GROQ_API_KEY", ""),
+        "groq_api_key": os.environ.get("GROQ_API_KEY", os.getenv("GROQ_API_KEY", "")),
         "processing": False,
         "pending_query": "",      # for suggestion chips
         "total_products": 0,
@@ -726,9 +736,9 @@ with st.sidebar:
     st.markdown('<div class="sidebar-section"><h4>🔑 API Configuration</h4>', unsafe_allow_html=True)
     api_input = st.text_input(
         "Groq API Key",
-        value=st.session_state.groq_api_key,
+        value=st.session_state.groq_api_key or os.environ.get("GROQ_API_KEY", ""),
         type="password",
-        placeholder="gsk_...",
+        placeholder="Auto-loaded from secrets  ✓" if os.environ.get("GROQ_API_KEY") else "gsk_...",
         label_visibility="collapsed",
     )
     if api_input:
@@ -965,40 +975,80 @@ with tab_chat:
                 "role": "user", "content": query, "time": ts
             })
 
-            # ── Hybrid Routing + Grounded RAG call ──────────────────────
+            # ── Hybrid query routing ─────────────────────────────────────
             with st.spinner("🤖 SmartMart AI is thinking…"):
-                result = ask_grounded(
-                    chain            = st.session_state.chain,
-                    vectorstore      = st.session_state.vectorstore,
-                    question         = query,
-                    score_threshold  = 1.0,
-                    k                = 5,
-                    df               = st.session_state.get("df"),  # for structured queries
-                )
+                route = classify_query(query)
+
+                if route == "domain_reject":
+                    result = {
+                        "answer":       (
+                            "I'm SmartMart AI 🛒 — your supermarket assistant! "
+                            "I can only help with questions about our product catalog "
+                            "(prices, offers, availability, nutrition, recommendations). "
+                            "I'm not able to help with that topic. "
+                            "Is there something from our store I can help you with?"
+                        ),
+                        "source_docs":  [],
+                        "scores":       [],
+                        "refused":      True,
+                        "refusal_type": "domain",
+                        "route":        "domain_reject",
+                    }
+
+                elif route == "structured":
+                    # Direct pandas filtering — no LLM needed
+                    result = handle_structured_query(query, st.session_state.df)
+
+                else:
+                    # Semantic RAG path — vector retrieval + Groq LLM
+                    result = ask_grounded(
+                        chain           = st.session_state.chain,
+                        vectorstore     = st.session_state.vectorstore,
+                        question        = query,
+                        score_threshold = 1.5,
+                        k               = 5,
+                    )
+                    result["route"] = "semantic"
 
             answer       = result["answer"]
-            source_docs  = result["source_docs"]
-            scores       = result["scores"]
+            source_docs  = result.get("source_docs", [])
+            scores       = result.get("scores", [])
             refused      = result["refused"]
             refusal_type = result["refusal_type"]
-            query_type   = result.get("query_type", "semantic")
+            route        = result.get("route", "semantic")
 
             ts = time.strftime("%H:%M")
             st.session_state.chat_history.append({
                 "role": "bot", "content": answer, "time": ts
             })
 
-            # ── Retrieved Context Panel (explainability) ─────────────────
-            if not refused and source_docs:
+            # ── Route badge ───────────────────────────────────────────────
+            badge_map = {
+                "structured":    ("🗂️ Answered by database filter", "#1e3a5f"),
+                "semantic":      ("🧠 Answered by RAG retrieval",   "#2d1b4e"),
+                "domain_reject": ("🚫 Outside supermarket scope",   "#3b1a1a"),
+            }
+            badge_text, badge_color = badge_map.get(route, ("", "#1a1a2e"))
+            if badge_text:
+                st.markdown(
+                    f"<div style='font-size:0.72rem;color:#aaa;"
+                    f"background:{badge_color};padding:3px 10px;"
+                    f"border-radius:6px;display:inline-block;"
+                    f"margin-bottom:6px;'>{badge_text}</div>",
+                    unsafe_allow_html=True,
+                )
+
+            # ── Retrieved context panel (semantic path only) ──────────────
+            if route == "semantic" and not refused and source_docs:
                 with st.expander("🔍 Retrieved Context  |  Sources used to answer", expanded=False):
                     st.caption(
-                        f"**{len(source_docs)} chunk(s)** passed the similarity filter "
-                        f"(threshold ≤ 1.0).  Lower score = more relevant."
+                        f"**{len(source_docs)} chunk(s)** passed the similarity filter. "
+                        f"Lower score = more relevant."
                     )
                     for i, (doc, score) in enumerate(zip(source_docs, scores), 1):
                         meta    = doc.metadata or {}
                         product = meta.get("product_name", meta.get("source", f"Chunk {i}"))
-                        bar_pct = max(0, int((1.0 - score) * 100))
+                        bar_pct = max(0, int((1.5 - score) / 1.5 * 100))
                         st.markdown(
                             f"**{i}. {product}** &nbsp;&nbsp;"
                             f"<span style='color:#a78bfa;font-size:0.8rem;'>"
@@ -1009,20 +1059,8 @@ with tab_chat:
                         if i < len(source_docs):
                             st.divider()
 
-            elif refused and refusal_type == "no_context":
-                st.info("🔍 No sufficiently relevant chunks found in the database for this query.", icon="ℹ️")
-            elif refused and refusal_type == "domain":
-                st.info("🚫 This question is outside the supermarket domain — no retrieval attempted.", icon="ℹ️")
-
-            # ── Query type badge (structured vs semantic) ─────────────────
-            if not refused:
-                if query_type == "structured":
-                    st.caption("⚡ *Answered via pandas filter (structured query)*")
-                else:
-                    st.caption("🧠 *Answered via RAG semantic retrieval*")
-
-            # ── Product recommendations (only when not refused) ───────────
-            if not refused and source_docs and st.session_state.vectorstore:
+            # ── Product recommendations (semantic path, not refused) ───────
+            if route == "semantic" and not refused and source_docs and st.session_state.vectorstore:
                 recs = get_product_recommendations(
                     st.session_state.vectorstore, query, k=4
                 )
@@ -1034,7 +1072,6 @@ with tab_chat:
                             render_product_card(product)
 
             st.rerun()
-
 # ═══════════════════════════════════════════════════════════════════════════
 #  TAB 2 — PRODUCTS
 # ═══════════════════════════════════════════════════════════════════════════
